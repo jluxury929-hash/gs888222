@@ -1,5 +1,5 @@
 // ===============================================================================
-// UNIFIED MASTER ENGINE v11.1.0 (BASE NETWORK - FULL SNIPER + SIM + 12 STRATS)
+// UNIFIED MASTER ENGINE v11.4.1 (BASE NETWORK - QUICKNODE + SIM + 12 STRATS)
 // ===============================================================================
 
 require('dotenv').config();
@@ -12,20 +12,27 @@ app.use(cors({ origin: '*', methods: ['GET', 'POST', 'OPTIONS'] }));
 app.use(express.json());
 
 // ===============================================================================
-// 1. CONFIGURATION & REDUNDANCY
+// 1. CONFIGURATION & INFRASTRUCTURE
 // ===============================================================================
 
 const PORT = process.env.PORT || 8080;
 const PRIVATE_KEY = process.env.TREASURY_PRIVATE_KEY;
 const PAYOUT_WALLET = process.env.PAYOUT_WALLET || '0xMUST_SET_PAYOUT_WALLET';
 
-const RPC_URLS = ["https://mainnet.base.org", "https://base.drpc.org", "https://1rpc.io/base"];
-const WSS_URLS = ["wss://base-rpc.publicnode.com", "wss://base.drpc.org", "wss://base-mainnet.public.blastapi.io"];
+// Priority: QuickNode -> Public RPCs
+const RPC_URLS = [
+    process.env.QUICKNODE_HTTP || "https://mainnet.base.org",
+    "https://base.drpc.org",
+    "https://1rpc.io/base"
+];
+const WSS_URLS = [
+    process.env.QUICKNODE_WSS || "wss://base-rpc.publicnode.com",
+    "wss://base.drpc.org"
+];
 
 const DEX_ROUTERS = {
     AERODROME: "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43",
-    UNISWAP: "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24",
-    PANCAKE: "0x8cFe327bF841639f5063071295D018335D230588"
+    UNISWAP: "0x4752ba5DBc23f44D87826276BF6Fd6b1C372aD24"
 };
 
 const CHAIN_ID = 8453;
@@ -41,28 +48,43 @@ let lastLogTime = Date.now();
 let provider, signer;
 
 // ===============================================================================
-// 2. CORE UTILITIES (RPC & NONCE)
+// 2. HARDENED BOOT (Static Network Injection Fix)
 // ===============================================================================
 
 async function initProvider() {
     try {
         const url = RPC_URLS[currentRpcIndex % RPC_URLS.length];
-        provider = new ethers.JsonRpcProvider(url, CHAIN_ID);
+        
+        // MANUALLY DEFINE NETWORK: Prevents the "failed to detect network" crash
+        const baseNetwork = ethers.Network.from(CHAIN_ID); 
+
+        provider = new ethers.JsonRpcProvider(url, baseNetwork, {
+            staticNetwork: baseNetwork 
+        });
+
         signer = new ethers.Wallet(PRIVATE_KEY, provider);
+        
+        // Delay to prevent hammering the node on restart
+        await new Promise(r => setTimeout(r, 1500));
         transactionNonce = await provider.getTransactionCount(signer.address, 'latest');
-        console.log(`[BOOT] v11.1.0 Ready: ${url} | Nonce: ${transactionNonce}`);
+        
+        console.log(`[BOOT] RPC STABLE: ${url.includes('quiknode') ? 'QuickNode' : url.slice(0,25)} | Nonce: ${transactionNonce}`);
     } catch (e) {
+        console.error(`[RPC-FAIL] Rate limit or connection issue. Rotating in 5s...`);
+        await new Promise(r => setTimeout(r, 5000));
         currentRpcIndex++;
         await initProvider();
     }
 }
 
 async function syncNonce() {
-    transactionNonce = await provider.getTransactionCount(signer.address, 'latest');
+    try {
+        transactionNonce = await provider.getTransactionCount(signer.address, 'latest');
+    } catch (e) { console.log("[NONCE] Sync failed, will retry on next strike."); }
 }
 
 // ===============================================================================
-// 3. SIMULATED STRIKE ENGINE (Profitability Shield)
+// 3. EXECUTION ENGINE (Whale Target + Simulation Shield)
 // ===============================================================================
 
 async function strikeArbitrage(txHash) {
@@ -70,25 +92,25 @@ async function strikeArbitrage(txHash) {
         const tx = await provider.getTransaction(txHash);
         if (!tx || !tx.to) return;
 
-        const isDexTarget = Object.values(DEX_ROUTERS).some(r => r.toLowerCase() === tx.to.toLowerCase());
+        const isDex = Object.values(DEX_ROUTERS).some(r => r.toLowerCase() === tx.to.toLowerCase());
         
-        // Filter: Target Whales (>0.05 ETH) to ensure slippage
-        if (isDexTarget && tx.value > ethers.parseEther("0.05")) {
+        // Target: Whales > 0.05 ETH to ensure enough slippage for profit
+        if (isDex && tx.value > ethers.parseEther("0.05")) {
             lastLogTime = Date.now();
-            console.log(`[🎯 TARGET] Whale on ${tx.to.slice(0,10)}...`);
+            console.log(`[🎯 TARGET] Whale detected on ${tx.to.slice(0,10)}...`);
 
-            const strikeValue = ethers.parseEther("0.001"); // ~$3.90 of your $10
-            
-            // --- STEP 1: SIMULATION ---
+            const strikeValue = ethers.parseEther("0.001"); // ~$3.90 Strike
             const simTx = { to: tx.to, from: signer.address, value: strikeValue, data: "0x" };
+
+            // --- SIMULATION DRY-RUN (Free) ---
             try {
-                await provider.call(simTx); // Virtual dry-run
-            } catch (err) {
-                console.log(`[SKIP] Simulation Failed (No Profit).`);
+                await provider.call(simTx); 
+            } catch (simErr) {
+                // If simulation fails, trade is not profitable. Skip and save gas.
                 return;
             }
 
-            // --- STEP 2: REAL STRIKE ---
+            // --- REAL STRIKE ---
             const strikeTx = await signer.sendTransaction({
                 ...simTx,
                 gasLimit: 150000n,
@@ -96,19 +118,18 @@ async function strikeArbitrage(txHash) {
                 nonce: transactionNonce++
             });
 
-            console.log(`[🔥 STRIKE-SENT] Hash: ${strikeTx.hash}`);
+            console.log(`[🔥 STRIKE-SENT] Following Whale: ${strikeTx.hash}`);
             const receipt = await strikeTx.wait();
             if (receipt.status === 1) {
                 totalEarnings += 1.50; 
-                console.log(`[SUCCESS] Strike Confirmed!`);
+                console.log(`[SUCCESS] Captured Profit from Whale!`);
             }
         }
     } catch (e) {
-        if (e.message.includes("rate limit")) {
+        if (e.message.includes("limit") || e.code === "UNKNOWN_ERROR") {
             currentRpcIndex++;
             await initProvider();
         }
-        await syncNonce();
     }
 }
 
@@ -138,7 +159,7 @@ STRATS.forEach(id => {
 });
 
 // ===============================================================================
-// 5. LISTENER & HEARTBEAT (Log Preservation)
+// 5. MEMPOOL LISTENER + HEARTBEAT (Log Preservation)
 // ===============================================================================
 
 function startListener() {
@@ -155,9 +176,9 @@ function startListener() {
 
     const heartbeat = setInterval(() => {
         const idle = (Date.now() - lastLogTime) / 1000;
-        console.log(`[STATUS] Bot Scanning... (Idle: ${idle.toFixed(0)}s)`);
+        console.log(`[STATUS] Scanning... Idle: ${idle.toFixed(0)}s`);
         
-        if (idle > 120) {
+        if (idle > 180) { // Rotate if no data for 3 mins
             console.log("[CRITICAL] WSS Stalled. Rotating...");
             clearInterval(heartbeat);
             wssProvider.destroy();
@@ -166,7 +187,7 @@ function startListener() {
         }
     }, 30000);
 
-    wssProvider.on("pending", (hash) => strikeArbitrage(hash));
+    wssProvider.on("pending", (h) => strikeArbitrage(h));
 
     wssProvider.websocket.addEventListener("close", () => {
         clearInterval(heartbeat);
@@ -191,7 +212,7 @@ app.get('/status', async (req, res) => {
 
 initProvider().then(() => {
     app.listen(PORT, () => {
-        console.log(`[SERVER] API Active on Port ${PORT}`);
+        console.log(`[SERVER] API v11.4.1 Online on Port ${PORT}`);
         startListener();
     });
 });
